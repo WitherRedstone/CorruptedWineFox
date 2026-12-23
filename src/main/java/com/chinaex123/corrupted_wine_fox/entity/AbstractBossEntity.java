@@ -5,7 +5,6 @@ import io.redspace.ironsspellbooks.api.spells.AbstractSpell;
 import io.redspace.ironsspellbooks.entity.mobs.IAnimatedAttacker;
 import io.redspace.ironsspellbooks.entity.mobs.abstract_spell_casting_mob.AbstractSpellCastingMob;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Holder;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
@@ -21,14 +20,15 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.BossEvent;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageTypes;
-import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LightningBolt;
+import net.minecraft.world.entity.OwnableEntity;
 import net.minecraft.world.entity.ai.goal.WrappedGoal;
 import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
@@ -468,13 +468,12 @@ public abstract class AbstractBossEntity extends AbstractSpellCastingMob impleme
     private int castStateDurationTicks(int state) {
         boolean flying = this.isFlying();
         return switch (state) {
-            case CAST_VISUAL_SHOT -> flying ? 24 : 20;
-            case CAST_VISUAL_BURST -> flying ? 48 : 42;
-            case CAST_VISUAL_SUMMON -> flying ? 48 : 38;
-            // 飞行状态没有 fly_cast_sweep，借用 fly_cast_shot
-            case CAST_VISUAL_SWEEP -> flying ? 24 : 32;
-            case CAST_STATE_CHANNEL_START -> flying ? 24 : 16;
-            case CAST_STATE_CHANNEL_END -> flying ? 24 : 14;
+            case CAST_VISUAL_SHOT -> flying ? 14 : 12;
+            case CAST_VISUAL_BURST -> flying ? 30 : 24;
+            case CAST_VISUAL_SUMMON -> flying ? 32 : 24;
+            case CAST_VISUAL_SWEEP -> flying ? 14 : 20;
+            case CAST_STATE_CHANNEL_START -> flying ? 12 : 8;
+            case CAST_STATE_CHANNEL_END -> flying ? 12 : 8;
             default -> 0;
         };
     }
@@ -573,8 +572,45 @@ public abstract class AbstractBossEntity extends AbstractSpellCastingMob impleme
                 || source.is(DamageTypes.FELL_OUT_OF_WORLD);
     }
 
+    /** 该法术是否走“单手快速施法”动作（供近战穿插快施选择用）。 */
+    public boolean isQuickCastSpell(AbstractSpell spell) {
+        return this.resolveCastVisual(spell) == CAST_VISUAL_SHOT;
+    }
+
+    /** 伤害来源是否来自 Boss 自己 / 分身 / 同队友方（含其投射物、区域云）。 */
+    private boolean isFriendlyFire(DamageSource source) {
+        // 原版闪电实体不记录施法者，雷暴/落雷又是 Boss 自己召的，闪电伤害一律不算友伤以外的伤害来源
+        if (source.is(DamageTypes.LIGHTNING_BOLT)) {
+            return true;
+        }
+        return this.isFriendlySourceEntity(source.getEntity())
+                || this.isFriendlySourceEntity(source.getDirectEntity());
+    }
+
+    private boolean isFriendlySourceEntity(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        if (entity == this || entity instanceof AbstractBossEntity) {
+            return true;
+        }
+        if (entity.getTeam() != null && this.isAlliedTo(entity)) {
+            return true;
+        }
+        if (entity instanceof Projectile projectile && projectile.getOwner() != null) {
+            return this.isFriendlySourceEntity(projectile.getOwner());
+        }
+        if (entity instanceof OwnableEntity ownable && ownable.getOwner() != null) {
+            return this.isFriendlySourceEntity(ownable.getOwner());
+        }
+        return false;
+    }
+
     @Override
     public boolean hurt(DamageSource source, float amount) {
+        if (this.isFriendlyFire(source)) {
+            return false;
+        }
         if (this.getPhase() == Phases.Transitioning.ordinal() && !ignoresBossProtection(source)) {
             return false;
         }
@@ -589,6 +625,9 @@ public abstract class AbstractBossEntity extends AbstractSpellCastingMob impleme
 
     @Override
     public boolean isInvulnerableTo(DamageSource source) {
+        if (this.isFriendlyFire(source)) {
+            return true;
+        }
         if (this.isSpawnProtected() && !ignoresBossProtection(source)) {
             return true;
         }
@@ -626,9 +665,8 @@ public abstract class AbstractBossEntity extends AbstractSpellCastingMob impleme
 
     @Override
     public boolean canBeAffected(MobEffectInstance effect) {
-        Holder<MobEffect> type = effect.getEffect();
-        if (type == MobEffects.POISON || type == MobEffects.WITHER
-                || type == MobEffects.MOVEMENT_SLOWDOWN || type == MobEffects.WEAKNESS) {
+        // 免疫所有负面效果
+        if (effect.getEffect().value().getCategory() == MobEffectCategory.HARMFUL) {
             return false;
         }
         return super.canBeAffected(effect);

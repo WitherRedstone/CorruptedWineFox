@@ -1,6 +1,7 @@
 package com.chinaex123.corrupted_wine_fox.entity.ai;
 
 import com.chinaex123.corrupted_wine_fox.config.CWFConfig;
+import com.chinaex123.corrupted_wine_fox.entity.AbstractBossEntity.Phases;
 import com.chinaex123.corrupted_wine_fox.entity.CorruptedWineFoxBossEntity;
 import io.redspace.ironsspellbooks.api.registry.SpellRegistry;
 import io.redspace.ironsspellbooks.api.spells.AbstractSpell;
@@ -32,10 +33,12 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     /** 玩家跑出这个倍率的距离就中途取消动作 */
     private static final float CANCEL_DISTANCE_MULTIPLIER = 1.6F;
     /** 单段命中后接下一段的概率 */
-    private static final float COMBO_CHANCE = 0.45F;
+    private static final float COMBO_CHANCE = 0.65F;
+    /** 贴身近战出刀时，改放一发单手快速法术的概率 */
+    private static final float MELEE_QUICK_CAST_CHANCE = 0.3F;
     /** 两段近战之间的冷却（tick） */
-    private static final int MELEE_COOLDOWN_MIN = 10;
-    private static final int MELEE_COOLDOWN_MAX = 22;
+    private static final int MELEE_COOLDOWN_MIN = 6;
+    private static final int MELEE_COOLDOWN_MAX = 12;
     /** 默认的施法冷却（tick），各阶段可以覆盖 */
     private static final int DEFAULT_SPELL_COOLDOWN_MIN = 30;
     private static final int DEFAULT_SPELL_COOLDOWN_MAX = 60;
@@ -47,11 +50,11 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     private static final double TELEPORT_RANGE = 10.0D;
     private static final int TELEPORT_COOLDOWN = 100;
     /** 辅助法术的冷却与随机穿插概率 */
-    private static final int SUPPORT_COOLDOWN = 120;
-    private static final float SUPPORT_CHANCE = 0.4F;
+    private static final int SUPPORT_COOLDOWN = 100;
+    private static final float SUPPORT_CHANCE = 0.35F;
     /** 持续类法术的冷却与随机穿插概率 */
-    private static final int CONTINUOUS_COOLDOWN = 160;
-    private static final float CONTINUOUS_CHANCE = 0.35F;
+    private static final int CONTINUOUS_COOLDOWN = 180;
+    private static final float CONTINUOUS_CHANCE = 0.25F;
     /** 飞行阶段：玩家超过这个距离就飞过去贴近 */
     private static final double FLIGHT_FOLLOW_DISTANCE = 8.0D;
     /** 飞行阶段：追到这个距离以内就停下悬停施法 */
@@ -186,6 +189,10 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
         if (this.meleeCooldown > 0) {
             this.meleeCooldown--;
         }
+        // 法术冷却每 tick 都走（包括施法动作/近战期间），不再等动作演完才开始倒数
+        if (this.spellCooldown > 0) {
+            this.spellCooldown--;
+        }
         this.boss.getLookControl().setLookAt(target);
 
         // 正在挥砍：推进动画
@@ -221,17 +228,20 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
                 && distanceSqr <= (double) (range * range)
                 && Utils.hasLineOfSight(this.boss.level(), this.boss, target, true);
 
-        // 3 格以内只打近战：近战冷却好了就砍，没好的话原地等下一刀（不施法、不被法术冷却卡住）
+        // 3 格以内以近战为主：出刀时有一定概率改放一发单手快速法术，然后继续砍
         if (inMeleeRange) {
             if (this.meleeCooldown <= 0) {
+                if (this.spellCooldown <= 0
+                        && this.boss.getRandom().nextFloat() < MELEE_QUICK_CAST_CHANCE
+                        && this.tryCastQuickSpell()) {
+                    return;
+                }
                 this.doMeleeAction();
             }
             return;
         }
 
-        // 法术冷却只在施法动作演完后才开始走
         if (this.spellCooldown > 0) {
-            --this.spellCooldown;
             return;
         }
         if (this.tryCastSpell(target, distanceSqr)) {
@@ -239,6 +249,29 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
         }
         // 既砍不到也放不出：下一 tick 立刻再试，交给移动逻辑去接近
         this.spellCooldown = 1;
+    }
+
+    /** 贴身近战时穿插的单手快速法术：只从攻击池里挑 resolveCastVisual 为 SHOT 的法术。 */
+    private boolean tryCastQuickSpell() {
+        List<AbstractSpell> quickSpells = new ArrayList<>();
+        for (AbstractSpell spell : this.attackSpells) {
+            if (this.boss.isQuickCastSpell(spell)) {
+                quickSpells.add(spell);
+            }
+        }
+        AbstractSpell spell = pickFrom(quickSpells);
+        if (spell == null) {
+            return false;
+        }
+        int level = this.pickSpellLevel(spell);
+        this.boss.initiateCastSpell(spell, level);
+        if (!this.boss.isCasting()) {
+            this.spellCooldown = 4;
+            return false;
+        }
+        this.spellCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), this.spellCooldownMin,
+                this.spellCooldownMax);
+        return true;
     }
 
     private boolean tryCastSpell(LivingEntity target, double distanceSqr) {
@@ -289,7 +322,7 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
             return false;
         }
 
-        int level = Mth.randomBetweenInclusive(this.boss.getRandom(), 1, 3);
+        int level = this.pickSpellLevel(spell);
         this.boss.initiateCastSpell(spell, level);
         if (this.boss.isCasting()) {
             this.spellCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), this.spellCooldownMin,
@@ -299,6 +332,32 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
             this.spellCooldown = 4;
         }
         return true;
+    }
+
+    /**
+     * 按阶段决定施法等级：一阶段 1~3 级、二阶段 4~6 级、三阶段 7~10 级（不超过该法术最大等级）。
+     * 法术最高等级低于阶段下限时（例如 3 级上限的法术放到三阶段），改按该法术的平均等级释放。
+     */
+    private int pickSpellLevel(AbstractSpell spell) {
+        int maxLevel = Math.max(1, spell.getMaxLevel());
+        int phase = this.boss.getPhase();
+        int min;
+        int max;
+        if (phase == Phases.SecondPhase.ordinal()) {
+            min = 4;
+            max = 6;
+        } else if (phase == Phases.ThirdPhase.ordinal()) {
+            min = 7;
+            max = 10;
+        } else {
+            min = 1;
+            max = 3;
+        }
+        if (maxLevel < min) {
+            // 没有对应的高等级：按该法术自身等级的平均值释放
+            return Math.clamp(maxLevel, 1, (maxLevel + 1) / 2);
+        }
+        return Mth.randomBetweenInclusive(this.boss.getRandom(), min, Math.min(max, maxLevel));
     }
 
     @Nullable

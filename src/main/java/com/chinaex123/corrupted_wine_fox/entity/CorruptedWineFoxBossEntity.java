@@ -41,6 +41,7 @@ import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
@@ -125,6 +126,8 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     private int repeatedDamageCount;
     private int recentHits;
     private boolean transitionPlayed;
+    /** 是否是从存档/NBT 读出来的（有 Health 存档才保留残血，新召唤的一律补满到配置上限） */
+    private boolean loadedFromSave;
     private double transitionTargetY = Double.NaN;
     private final Set<UUID> activeClones = new HashSet<>();
 
@@ -132,6 +135,8 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         super(type, level);
         this.moveControl = new FireBossMoveControl(this);
         this.applyConfiguredHealth();
+        // 父类构造器是按属性表里的 MAX_BOSS_HEALTH=600 设的初始血量，配置改大后要把当前血量补满到配置上限
+        this.setHealth(this.getMaxHealth());
     }
 
     private void applyConfiguredHealth() {
@@ -162,7 +167,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
 
     @Override
     protected int resolveCastVisual(AbstractSpell spell) {
-        // 持续类：走 channel start -> loop -> end 三段施法动作（含被归到持续池的长引导法术）
+        // 持续类：走 channel start -> loop -> end 三段施法动作
         if (spell.getCastType() == CastType.CONTINUOUS
                 || spell == SpellRegistry.FIREBALL_SPELL.get()
                 || spell == SpellRegistry.THUNDERSTORM_SPELL.get()) {
@@ -228,7 +233,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     private void registerFirstPhaseGoals() {
         this.clearGoals();
         this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.attackGoal = this.createAttackGoal(FIRST_PHASE_MOVESET, 1.15D, 40, 70,
+        this.attackGoal = this.createAttackGoal(FIRST_PHASE_MOVESET, 1.15D, 28, 44,
                 spellsOf(
                         SpellRegistry.BLOOD_SLASH_SPELL,      // 猩红斩击
                         SpellRegistry.ACUPUNCTURE_SPELL,      // 猩红刺狱
@@ -256,12 +261,14 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
 
         this.targetSelector.addGoal(1, new HurtByTargetGoal(this));
         this.targetSelector.addGoal(2, new NearestAttackableTargetGoal<>(this, Player.class, true));
+        this.targetSelector.addGoal(3, new NearestAttackableTargetGoal<>(this, Mob.class, 8, true, false,
+                living -> living instanceof Enemy && !this.isAlliedTo(living)));
     }
 
     private void registerSecondPhaseGoals() {
         this.clearGoals();
         this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.attackGoal = this.createAttackGoal(SECOND_PHASE_MOVESET, 1.25D, 30, 55,
+        this.attackGoal = this.createAttackGoal(SECOND_PHASE_MOVESET, 1.25D, 20, 34,
                 spellsOf(
                         SpellRegistry.WITHER_SKULL_SPELL,     // 凋零之首
                         SpellRegistry.FIRECRACKER_SPELL,      // 烟火四射
@@ -288,12 +295,14 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
 
         this.targetSelector.addGoal(1, new HurtByTargetGoal(this));
         this.targetSelector.addGoal(2, new NearestAttackableTargetGoal<>(this, Player.class, true));
+        this.targetSelector.addGoal(3, new NearestAttackableTargetGoal<>(this, Mob.class, 8, true, false,
+                living -> living instanceof Enemy && !this.isAlliedTo(living)));
     }
 
     private void registerThirdPhaseGoals() {
         this.clearGoals();
         this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.attackGoal = this.createAttackGoal(THIRD_PHASE_MOVESET, 1.4D, 20, 40,
+        this.attackGoal = this.createAttackGoal(THIRD_PHASE_MOVESET, 1.4D, 12, 24,
                 spellsOf(
                         SpellRegistry.WITHER_SKULL_SPELL,     // 凋零之首
                         SpellRegistry.FIRECRACKER_SPELL,      // 烟火四射
@@ -322,6 +331,8 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
 
         this.targetSelector.addGoal(1, new HurtByTargetGoal(this));
         this.targetSelector.addGoal(2, new NearestAttackableTargetGoal<>(this, Player.class, true));
+        this.targetSelector.addGoal(3, new NearestAttackableTargetGoal<>(this, Mob.class, 8, true, false,
+                living -> living instanceof Enemy && !this.isAlliedTo(living)));
     }
 
     private CorruptedWineFoxBossAttackGoal createAttackGoal(List<AttackAnimationData> moveset, double speed, int intervalMin,
@@ -877,6 +888,10 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         super.onAddedToLevel();
         if (!this.level().isClientSide) {
             this.applyConfiguredHealth();
+            if (!this.loadedFromSave) {
+                // 新召唤：按配置最大血量补满（覆盖任何在构造后把血量按 600 初始化的路径）
+                this.setHealth(this.getMaxHealth());
+            }
             this.joinBossTeam();
             this.updateHeldWeapon();
         }
@@ -945,7 +960,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         MobEffectInstance current = this.getEffect(MobEffects.DAMAGE_RESISTANCE);
         boolean valid = current != null
                 && current.isInfiniteDuration()
-                && current.getAmplifier() >= 1
+                && current.getAmplifier() >= 2
                 && current.isVisible()
                 && current.showIcon();
         if (valid) {
@@ -954,7 +969,8 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         if (current != null) {
             this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
         }
-        this.addEffect(new MobEffectInstance(MobEffects.DAMAGE_RESISTANCE, -1, 1, false, true, true));
+        // 抗性提升 III（amplifier 2）
+        this.addEffect(new MobEffectInstance(MobEffects.DAMAGE_RESISTANCE, -1, 2, false, true, true));
     }
 
     @Override
@@ -1150,6 +1166,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     @Override
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
+        this.loadedFromSave = tag.contains("Health");
         this.isClone = tag.getBoolean("IsClone");
         this.cloneLifetime = tag.getInt("CloneLifetime");
         this.transitionPlayed = tag.getBoolean("TransitionPlayed");

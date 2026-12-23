@@ -10,7 +10,6 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
 import net.neoforged.neoforge.event.entity.EntityAttributeCreationEvent;
 
-/** 模组级事件监听集中注册在这里，主类只做注册入口。 */
 public final class CWFCommonEvents {
     private CWFCommonEvents() {
     }
