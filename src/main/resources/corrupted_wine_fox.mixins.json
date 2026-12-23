@@ -3,6 +3,9 @@
   "package": "com.chinaex123.corrupted_wine_fox.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [],
+  "client": [
+    "client.HumanoidModelMixin"
+  ],
   "injectors": {
     "defaultRequire": 1
   },

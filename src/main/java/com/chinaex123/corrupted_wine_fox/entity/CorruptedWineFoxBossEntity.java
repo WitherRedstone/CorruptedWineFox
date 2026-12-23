@@ -4,16 +4,19 @@ import com.chinaex123.corrupted_wine_fox.CorruptedWineFox;
 import com.chinaex123.corrupted_wine_fox.config.CWFConfig;
 import com.chinaex123.corrupted_wine_fox.entity.ai.CorruptedWineFoxBossAttackGoal;
 import com.chinaex123.corrupted_wine_fox.init.CWFEntities;
+import com.chinaex123.corrupted_wine_fox.init.CWFItems;
 import io.redspace.ironsspellbooks.api.registry.AttributeRegistry;
 import io.redspace.ironsspellbooks.api.registry.SpellRegistry;
-import io.redspace.ironsspellbooks.registries.ItemRegistry;
 import io.redspace.ironsspellbooks.api.spells.AbstractSpell;
+import io.redspace.ironsspellbooks.api.spells.CastType;
 import io.redspace.ironsspellbooks.api.spells.SpellData;
 import io.redspace.ironsspellbooks.entity.mobs.goals.PatrolNearLocationGoal;
 import io.redspace.ironsspellbooks.entity.mobs.goals.melee.AttackAnimationData;
 import io.redspace.ironsspellbooks.entity.mobs.wizards.fire_boss.FireBossMoveControl;
 import io.redspace.ironsspellbooks.entity.mobs.wizards.fire_boss.NotIdioticNavigation;
+import io.redspace.ironsspellbooks.spells.ender.TeleportSpell;
 import net.minecraft.core.Holder;
+import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
@@ -42,10 +45,12 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerLevelAccessor;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.Scoreboard;
 import org.jetbrains.annotations.NotNull;
+import org.joml.Vector3f;
 
 import java.util.*;
 import java.util.function.Supplier;
@@ -69,25 +74,39 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     private static final int TRANSITION_TIME = 200;
+    /** 转阶段升空时的扩张圆环特效时间窗口（相对转阶段开始的 tick，约 6.5s ~ 8.5s） */
+    private static final int RING_EFFECT_START_TICK = 130;
+    private static final int RING_EFFECT_END_TICK = 170;
+
+    // AttackAnimationData 的命中参数是“剩余 tick”：命中时刻 = 长度 - 参数
+    // attack 0.375s：手臂在 0.25s 完全伸展，命中帧 5 tick（剩 3）
+    private static final AttackAnimationData ATTACK_QUICK = new AttackAnimationData(8, "attack", 3);
+    // attack_cross 1.25s：两段躯干挥转峰值 0.45s / 0.7s，命中帧 9 / 14 tick（剩 16 / 11）
+    private static final AttackAnimationData ATTACK_CROSS = new AttackAnimationData(25, "attack_cross", 16, 11);
+    // attack_foxfire 1.9s：双手前推 1.1s，命中帧 22 tick（剩 16）
+    private static final AttackAnimationData ATTACK_FOXFIRE = new AttackAnimationData(38, "attack_foxfire", 16);
+    // attack_tail_spin 1.6s：0.4~0.8s 旋转扫过正面，命中帧 10 tick / 0.5s（剩 22）
+    private static final AttackAnimationData ATTACK_TAIL_SPIN = new AttackAnimationData(32, "attack_tail_spin", 22);
+    // attack_skyfall 2.1s：1.15s 落地，命中帧 23 tick（剩 19）
+    private static final AttackAnimationData ATTACK_SKYFALL = new AttackAnimationData(42, "attack_skyfall", 19);
 
     private static final List<AttackAnimationData> FIRST_PHASE_MOVESET = List.of(
-            new AttackAnimationData(9, "simple_sword_upward_swipe", 6),
-            new AttackAnimationData(10, "simple_sword_horizontal_cross_swipe", 7),
-            new AttackAnimationData(21, "simple_sword_downstrike", 14));
+            ATTACK_QUICK,
+            ATTACK_CROSS,
+            ATTACK_TAIL_SPIN);
 
     private static final List<AttackAnimationData> SECOND_PHASE_MOVESET = List.of(
-            new AttackAnimationData(9, "simple_sword_upward_swipe", 6),
-            new AttackAnimationData(8, "simple_sword_lunge_stab", 4),
-            new AttackAnimationData(10, "simple_sword_horizontal_cross_swipe", 7),
-            new AttackAnimationData(21, "simple_sword_downstrike", 14));
+            ATTACK_QUICK,
+            ATTACK_CROSS,
+            ATTACK_FOXFIRE,
+            ATTACK_TAIL_SPIN);
 
     private static final List<AttackAnimationData> THIRD_PHASE_MOVESET = List.of(
-            new AttackAnimationData(9, "simple_sword_upward_swipe", 6),
-            new AttackAnimationData(8, "simple_sword_lunge_stab", 4),
-            new AttackAnimationData(10, "simple_sword_horizontal_cross_swipe", 7),
-            new AttackAnimationData(26, "sword_single_upward", 13),
-            new AttackAnimationData(43, "sword_double_slash", 12, 30),
-            new AttackAnimationData(48, "dead_king_slam", 30));
+            ATTACK_QUICK,
+            ATTACK_CROSS,
+            ATTACK_FOXFIRE,
+            ATTACK_TAIL_SPIN,
+            ATTACK_SKYFALL);
 
     private static final String BOSS_TEAM_NAME = "corrupted_wine_fox_boss_family";
 
@@ -106,6 +125,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     private int repeatedDamageCount;
     private int recentHits;
     private boolean transitionPlayed;
+    private double transitionTargetY = Double.NaN;
     private final Set<UUID> activeClones = new HashSet<>();
 
     public CorruptedWineFoxBossEntity(EntityType<? extends CorruptedWineFoxBossEntity> type, Level level) {
@@ -140,6 +160,52 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
                 .add(AttributeRegistry.SPELL_POWER, 1.0D);
     }
 
+    @Override
+    protected int resolveCastVisual(AbstractSpell spell) {
+        // 持续类：走 channel start -> loop -> end 三段施法动作（含被归到持续池的长引导法术）
+        if (spell.getCastType() == CastType.CONTINUOUS
+                || spell == SpellRegistry.FIREBALL_SPELL.get()
+                || spell == SpellRegistry.THUNDERSTORM_SPELL.get()) {
+            return CAST_VISUAL_CHANNEL;
+        }
+        // 横扫：斩击/环绕类
+        if (spell == SpellRegistry.BLOOD_SLASH_SPELL.get()
+                || spell == SpellRegistry.SHADOW_SLASH.get()
+                || spell == SpellRegistry.ECHOING_STRIKES_SPELL.get()
+                || spell == SpellRegistry.HEAT_SURGE_SPELL.get()) {
+            return CAST_VISUAL_SWEEP;
+        }
+        // 高举召唤：瞬移、控制、增益、闪避、治疗类
+        if (spell == SpellRegistry.BLOOD_STEP_SPELL.get()
+                || spell == SpellRegistry.TELEPORT_SPELL.get()
+                || spell == SpellRegistry.ARCANE_SHACKLE_SPELL.get()
+                || spell == SpellRegistry.ICE_SPIKES_SPELL.get()
+                || spell == SpellRegistry.EVASION_SPELL.get()
+                || spell == SpellRegistry.CHARGE_SPELL.get()
+                || spell == SpellRegistry.HEAL_SPELL.get()
+                || spell == SpellRegistry.GREATER_HEAL_SPELL.get()) {
+            return CAST_VISUAL_SUMMON;
+        }
+        // 双手重型：高威力弹道/射线/范围
+        if (spell == SpellRegistry.ARROW_VOLLEY_SPELL.get()
+                || spell == SpellRegistry.WITHER_SKULL_SPELL.get()
+                || spell == SpellRegistry.SUNBEAM_SPELL.get()
+                || spell == SpellRegistry.RAY_OF_FROST_SPELL.get()
+                || spell == SpellRegistry.FIRECRACKER_SPELL.get()) {
+            return CAST_VISUAL_BURST;
+        }
+        // 单手快速：常规弹道/瞬间伤害
+        if (spell == SpellRegistry.MAGIC_MISSILE_SPELL.get()
+                || spell == SpellRegistry.FIREBOLT_SPELL.get()
+                || spell == SpellRegistry.ICICLE_SPELL.get()
+                || spell == SpellRegistry.CHAIN_LIGHTNING_SPELL.get()
+                || spell == SpellRegistry.LIGHTNING_BOLT_SPELL.get()
+                || spell == SpellRegistry.ACUPUNCTURE_SPELL.get()) {
+            return CAST_VISUAL_SHOT;
+        }
+        return super.resolveCastVisual(spell);
+    }
+
     @SafeVarargs
     private static List<AbstractSpell> spellsOf(Supplier<? extends AbstractSpell>... suppliers) {
         List<AbstractSpell> spells = new ArrayList<>();
@@ -164,30 +230,25 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         this.goalSelector.addGoal(0, new FloatGoal(this));
         this.attackGoal = this.createAttackGoal(FIRST_PHASE_MOVESET, 1.15D, 40, 70,
                 spellsOf(
-                        SpellRegistry.FLAMING_STRIKE_SPELL, // 烈焰斩击
-                        SpellRegistry.MAGIC_MISSILE_SPELL,  // 魔法飞弹
-                        SpellRegistry.MAGIC_ARROW_SPELL,    // 魔法箭
-                        SpellRegistry.CHAIN_LIGHTNING_SPELL,    // 连锁闪电
-                        SpellRegistry.BLOOD_NEEDLES_SPELL,  // 猩红之刺
-                        SpellRegistry.FIREBOLT_SPELL,   // 火焰箭
-                        SpellRegistry.FIREBALL_SPELL,   // 火球术
-                        SpellRegistry.MAGMA_BOMB_SPELL, // 岩浆炸弹
-                        SpellRegistry.POISON_ARROW_SPELL,   // 毒箭射击
-                        SpellRegistry.POISON_SPLASH_SPELL   // 毒液飞溅
+                        SpellRegistry.BLOOD_SLASH_SPELL,      // 猩红斩击
+                        SpellRegistry.ACUPUNCTURE_SPELL,      // 猩红刺狱
+                        SpellRegistry.SHADOW_SLASH,           // 暗影斩击
+                        SpellRegistry.MAGIC_MISSILE_SPELL,    // 魔法飞弹
+                        SpellRegistry.ARROW_VOLLEY_SPELL      // 万箭齐发
                 ),
                 spellsOf(
-                        SpellRegistry.FROSTWAVE_SPELL   // 冰浪
+                        SpellRegistry.BLOOD_STEP_SPELL        // 血步
                 ),
                 spellsOf(
-                        SpellRegistry.COUNTERSPELL_SPELL,   // 法术反制
-                        SpellRegistry.INVISIBILITY_SPELL,   // 隐身术
-                        SpellRegistry.ARROW_VOLLEY_SPELL,   // 万箭齐发
-                        SpellRegistry.THROW_SPELL,  // 投掷
-                        SpellRegistry.THUNDERSTORM_SPELL,   // 雷暴
-                        SpellRegistry.BLIGHT_SPELL, // 枯萎术
-                        SpellRegistry.ROOT_SPELL    // 纠缠根须
+                        SpellRegistry.FIREBALL_SPELL          // 火球术（穿插）
                 ),
-                0.75F, 40, 70);
+                spellsOf(
+                        SpellRegistry.ARCANE_SHACKLE_SPELL,   // 奥术镣铐
+                        SpellRegistry.ECHOING_STRIKES_SPELL,  // 回响打击
+                        SpellRegistry.HEAT_SURGE_SPELL,       // 焰涌
+                        SpellRegistry.ICE_SPIKES_SPELL        // 冰霜尖刺
+                ),
+                40, 70);
         this.goalSelector.addGoal(2, this.attackGoal);
         this.goalSelector.addGoal(6, new PatrolNearLocationGoal(this, 32.0F, 0.9D));
         this.goalSelector.addGoal(7, new LookAtPlayerGoal(this, Player.class, 8.0F));
@@ -202,36 +263,25 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         this.goalSelector.addGoal(0, new FloatGoal(this));
         this.attackGoal = this.createAttackGoal(SECOND_PHASE_MOVESET, 1.25D, 30, 55,
                 spellsOf(
-                        SpellRegistry.BLOOD_SLASH_SPELL,   // 猩红斩击
-                        SpellRegistry.SHADOW_SLASH,   // 暗影斩击
-                        SpellRegistry.BLOOD_NEEDLES_SPELL,   // 猩红之刺
-                        SpellRegistry.FIREBOLT_SPELL,   // 火焰箭
-                        SpellRegistry.SNOWBALL_SPELL,   // 雪球术
-                        SpellRegistry.LIGHTNING_BOLT_SPELL,   // 落雷
-                        SpellRegistry.FIREBALL_SPELL,   // 火球术
-                        SpellRegistry.MAGMA_BOMB_SPELL,   // 岩浆炸弹
-                        SpellRegistry.POISON_SPLASH_SPELL   // 毒液飞溅
+                        SpellRegistry.WITHER_SKULL_SPELL,     // 凋零之首
+                        SpellRegistry.FIRECRACKER_SPELL,      // 烟火四射
+                        SpellRegistry.FIREBOLT_SPELL,         // 火焰箭
+                        SpellRegistry.ICICLE_SPELL,           // 冰锥
+                        SpellRegistry.RAY_OF_FROST_SPELL      // 冰霜射线
                 ),
                 spellsOf(
-                        SpellRegistry.ARCANE_SHACKLE_SPELL,   // 奥术镣铐
-                        SpellRegistry.SHIELD_SPELL,   // 护盾术
-                        SpellRegistry.ICE_TOMB_SPELL,   // 冰霜之墓
-                        SpellRegistry.OAKSKIN_SPELL   // 橡肤
+                        SpellRegistry.TELEPORT_SPELL          // 传送术
                 ),
                 spellsOf(
-                        SpellRegistry.COUNTERSPELL_SPELL,   // 法术反制
-                        SpellRegistry.TELEPORT_SPELL,   // 传送术
-                        SpellRegistry.ECHOING_STRIKES_SPELL,   // 回响打击
-                        SpellRegistry.HEAL_SPELL,   // 治疗
-                        SpellRegistry.BLOOD_STEP_SPELL,   // 血步
-                        SpellRegistry.INVISIBILITY_SPELL,   // 隐身术
-                        SpellRegistry.ARROW_VOLLEY_SPELL,   // 万箭齐发
-                        SpellRegistry.THROW_SPELL,   // 投掷
-                        SpellRegistry.FANG_SWIRL_SPELL,   // 尖牙旋涡
-                        SpellRegistry.THUNDERSTORM_SPELL,   // 雷暴
-                        SpellRegistry.BLIGHT_SPELL  // 枯萎术
+                        SpellRegistry.FIREBALL_SPELL          // 火球术
                 ),
-                0.55F, 30, 55);
+                spellsOf(
+                        SpellRegistry.EVASION_SPELL,          // 末影闪避
+                        SpellRegistry.ECHOING_STRIKES_SPELL,  // 回响打击
+                        SpellRegistry.HEAL_SPELL,             // 治疗
+                        SpellRegistry.ICE_SPIKES_SPELL        // 冰霜尖刺
+                ),
+                30, 55);
         this.goalSelector.addGoal(2, this.attackGoal);
         this.goalSelector.addGoal(6, new PatrolNearLocationGoal(this, 32.0F, 1.0D));
         this.goalSelector.addGoal(7, new LookAtPlayerGoal(this, Player.class, 16.0F));
@@ -245,36 +295,27 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         this.goalSelector.addGoal(0, new FloatGoal(this));
         this.attackGoal = this.createAttackGoal(THIRD_PHASE_MOVESET, 1.4D, 20, 40,
                 spellsOf(
-                        SpellRegistry.BLOOD_SLASH_SPELL, // 猩红斩击
-                        SpellRegistry.SHADOW_SLASH, // 暗影斩击
-                        SpellRegistry.FIREBOLT_SPELL, // 火焰箭
-                        SpellRegistry.SNOWBALL_SPELL, // 雪球术
-                        SpellRegistry.LIGHTNING_BOLT_SPELL, // 落雷
-                        SpellRegistry.FIREBALL_SPELL, // 火球术
-                        SpellRegistry.MAGMA_BOMB_SPELL, // 岩浆炸弹
-                        SpellRegistry.POISON_SPLASH_SPELL // 毒液飞溅
+                        SpellRegistry.WITHER_SKULL_SPELL,     // 凋零之首
+                        SpellRegistry.FIRECRACKER_SPELL,      // 烟火四射
+                        SpellRegistry.SUNBEAM_SPELL,          // 烈阳射线
+                        SpellRegistry.ICICLE_SPELL,           // 冰锥
+                        SpellRegistry.RAY_OF_FROST_SPELL,     // 冰霜射线
+                        SpellRegistry.CHAIN_LIGHTNING_SPELL,  // 连锁闪电
+                        SpellRegistry.LIGHTNING_BOLT_SPELL    // 落雷
+                ),
+                spellsOf(),
+                spellsOf(
+                        SpellRegistry.THUNDERSTORM_SPELL,     // 雷暴
+                        SpellRegistry.FIREBALL_SPELL          // 火球术
                 ),
                 spellsOf(
-                        SpellRegistry.ARCANE_SHACKLE_SPELL, // 奥术镣铐
-                        SpellRegistry.ICE_TOMB_SPELL, // 冰霜之墓
-                        SpellRegistry.OAKSKIN_SPELL // 橡肤
+                        SpellRegistry.ARCANE_SHACKLE_SPELL,   // 奥术镣铐
+                        SpellRegistry.ECHOING_STRIKES_SPELL,  // 回响打击
+                        SpellRegistry.EVASION_SPELL,          // 末影闪避
+                        SpellRegistry.HEAL_SPELL,             // 治疗
+                        SpellRegistry.CHARGE_SPELL            // 超负荷
                 ),
-                spellsOf(
-                        SpellRegistry.COUNTERSPELL_SPELL, // 法术反制
-                        SpellRegistry.EVASION_SPELL, // 末影闪避
-                        SpellRegistry.TELEPORT_SPELL, // 传送术
-                        SpellRegistry.ECHOING_STRIKES_SPELL, // 回响打击
-                        SpellRegistry.HEAL_SPELL, // 治疗
-                        SpellRegistry.BLOOD_STEP_SPELL, // 血步
-                        SpellRegistry.INVISIBILITY_SPELL, // 隐身术
-                        SpellRegistry.ARROW_VOLLEY_SPELL, // 万箭齐发
-                        SpellRegistry.THROW_SPELL, // 投掷
-                        SpellRegistry.FANG_SWIRL_SPELL, // 尖牙旋涡
-                        SpellRegistry.CHARGE_SPELL, // 超负荷
-                        SpellRegistry.THUNDERSTORM_SPELL, // 雷暴
-                        SpellRegistry.BLIGHT_SPELL // 枯萎术
-                ),
-                0.6F, 18, 34);
+                18, 34);
         this.goalSelector.addGoal(2, this.attackGoal);
         this.goalSelector.addGoal(6, new PatrolNearLocationGoal(this, 32.0F, 1.0D));
         this.goalSelector.addGoal(7, new LookAtPlayerGoal(this, Player.class, 20.0F));
@@ -284,18 +325,20 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     private CorruptedWineFoxBossAttackGoal createAttackGoal(List<AttackAnimationData> moveset, double speed, int intervalMin,
-                                                            int intervalMax, List<AbstractSpell> attack, List<AbstractSpell> defense, List<AbstractSpell> support,
-                                                            float meleeChance, int spellCooldownMin, int spellCooldownMax) {
+                                                            int intervalMax, List<AbstractSpell> attack,
+                                                            List<AbstractSpell> teleport, List<AbstractSpell> continuous,
+                                                            List<AbstractSpell> support,
+                                                            int spellCooldownMin, int spellCooldownMax) {
         CorruptedWineFoxBossAttackGoal goal = new CorruptedWineFoxBossAttackGoal(this, moveset, speed, intervalMin, intervalMax);
         goal.setMeleeAttackInverval(10, 30);
         goal.setMeleeMovespeedModifier(1.5F);
         goal.setSpellQuality(1.0F, 2.0F);
-        goal.setSpells(attack, defense, List.of(), support);
+        goal.setSpells(attack, List.of(), continuous, support);
         goal.setAttackSpells(attack);
-        goal.setDefenseSpells(defense);
-        goal.setHealSpells(spellsOf(SpellRegistry.HEAL_SPELL, SpellRegistry.GREATER_HEAL_SPELL));
+        goal.setTeleportSpells(teleport);
+        goal.setContinuousSpells(continuous);
+        goal.setSupportSpells(support);
         goal.setSpellCooldownRange(spellCooldownMin, spellCooldownMax);
-        goal.setMeleeChance(meleeChance);
         return goal;
     }
 
@@ -303,6 +346,9 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     public void tick() {
         super.tick();
         if (this.level().isClientSide) {
+            return;
+        }
+        if (this.isDeadOrDying()) {
             return;
         }
 
@@ -391,6 +437,15 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     private void tickSecondPhase() {
+        Player target = this.getTarget() instanceof Player player ? player
+                : this.level().getNearestPlayer(this, 32.0D);
+        if (target != null && this.shadowstepCooldown <= 0 && !this.isCasting() && !this.isCastingVisual()
+                && this.distanceToSqr(target) > 8.0D * 8.0D) {
+            if (this.shadowstepBehind(target)) {
+                this.shadowstepCooldown = CWFConfig.SHADOWSTEP_COOLDOWN.get();
+            }
+        }
+
         if (this.cloneSummonCooldown <= 0 && this.countActiveClones() < CWFConfig.MAX_CLONES_PHASE_TWO.get()) {
             try {
                 this.summonClones(1, CWFConfig.CLONE_LIFETIME.get());
@@ -407,12 +462,6 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
                 : this.level().getNearestPlayer(this, 32.0D);
         if (target == null) {
             return;
-        }
-
-        if (this.shadowstepCooldown <= 0 && this.distanceToSqr(target) > 8.0D * 8.0D) {
-            if (this.shadowstepBehind(target)) {
-                this.shadowstepCooldown = CWFConfig.SHADOWSTEP_COOLDOWN.get();
-            }
         }
 
         if (this.mirrorTheftCooldown <= 0 && this.distanceToSqr(target) < 18.0D * 18.0D) {
@@ -459,16 +508,18 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     public void onMeleeHit(LivingEntity target) {
-        if (this.getPhase() != Phases.ThirdPhase.ordinal() || this.level().isClientSide
-                || this.lifestealCooldown > 0) {
+        // 近战吸血只在一、二阶段生效（三阶段飞行只施法不近战）
+        int phase = this.getPhase();
+        boolean meleePhase = phase == Phases.FirstPhase.ordinal() || phase == Phases.SecondPhase.ordinal();
+        if (!meleePhase || this.level().isClientSide || this.lifestealCooldown > 0) {
             return;
         }
-        float hearts = CWFConfig.PHASE_THREE_LIFESTEAL_HEARTS.get().floatValue();
+        float hearts = CWFConfig.MELEE_LIFESTEAL_HEARTS.get().floatValue();
         if (hearts <= 0.0F || this.getHealth() >= this.getMaxHealth()) {
             return;
         }
         this.heal(hearts * 2.0F);
-        this.lifestealCooldown = CWFConfig.PHASE_THREE_LIFESTEAL_COOLDOWN.get() * 20;
+        this.lifestealCooldown = CWFConfig.MELEE_LIFESTEAL_COOLDOWN.get() * 20;
         if (this.level() instanceof ServerLevel serverLevel) {
             serverLevel.sendParticles(ParticleTypes.SOUL_FIRE_FLAME, target.getX(), target.getY() + 1.0D,
                     target.getZ(), 8, 0.3D, 0.5D, 0.3D, 0.02D);
@@ -516,9 +567,13 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             double radius = 3.5D + this.random.nextDouble() * 1.5D;
             double x = this.getX() + Math.cos(angle) * radius;
             double z = this.getZ() + Math.sin(angle) * radius;
-            double y = this.getY();
+            // 三阶段 Boss 在空中，分身要落到落点正下方的地面生成，不然会从 3~5 格高空摔下来扣血
+            double baseY = this.isFlying()
+                    ? serverLevel.getHeight(Heightmap.Types.MOTION_BLOCKING, Mth.floor(x), Mth.floor(z))
+                    : this.getY();
+            double y = baseY;
             for (double dy : new double[]{0.0D, 1.0D, -1.0D, 2.0D}) {
-                double candidateY = this.getY() + dy;
+                double candidateY = baseY + dy;
                 if (serverLevel.noCollision(clone, clone.getBoundingBox()
                         .move(x - clone.getX(), candidateY - clone.getY(), z - clone.getZ()))) {
                     y = candidateY;
@@ -527,13 +582,15 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             }
 
             clone.moveTo(x, y, z, this.getYRot(), 0.0F);
+            clone.resetFallDistance();
             serverLevel.addFreshEntity(clone);
             clone.joinBossTeam();
             if (currentTarget != null) {
                 clone.setTarget(currentTarget);
             }
             if (clone.getAttackGoal() != null) {
-                clone.getAttackGoal().setHealSpells(List.of());
+                // 分身只按第一阶段池子行动，不再单独塞治疗
+                clone.getAttackGoal().setSupportSpells(List.of());
             }
             serverLevel.sendParticles(ParticleTypes.REVERSE_PORTAL, x, y + 1.0D, z, 24, 0.4D, 0.8D, 0.4D, 0.1D);
             this.activeClones.add(clone.getUUID());
@@ -549,6 +606,43 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         }
     }
 
+    public boolean isClone() {
+        return this.isClone;
+    }
+
+    /** 击杀掉落法术卷轴用的法术池：Boss 三个阶段会用到的全部法术（去重）。 */
+    public static List<AbstractSpell> getDropSpellPool() {
+        return spellsOf(
+                // 一阶段
+                SpellRegistry.BLOOD_SLASH_SPELL,
+                SpellRegistry.ACUPUNCTURE_SPELL,
+                SpellRegistry.SHADOW_SLASH,
+                SpellRegistry.MAGIC_MISSILE_SPELL,
+                SpellRegistry.ARROW_VOLLEY_SPELL,
+                SpellRegistry.BLOOD_STEP_SPELL,
+                SpellRegistry.FIREBALL_SPELL,
+                SpellRegistry.ARCANE_SHACKLE_SPELL,
+                SpellRegistry.ECHOING_STRIKES_SPELL,
+                SpellRegistry.HEAT_SURGE_SPELL,
+                SpellRegistry.ICE_SPIKES_SPELL,
+                // 二阶段
+                SpellRegistry.WITHER_SKULL_SPELL,
+                SpellRegistry.FIRECRACKER_SPELL,
+                SpellRegistry.FIREBOLT_SPELL,
+                SpellRegistry.ICICLE_SPELL,
+                SpellRegistry.RAY_OF_FROST_SPELL,
+                SpellRegistry.TELEPORT_SPELL,
+                SpellRegistry.EVASION_SPELL,
+                SpellRegistry.HEAL_SPELL,
+                // 三阶段
+                SpellRegistry.SUNBEAM_SPELL,
+                SpellRegistry.CHAIN_LIGHTNING_SPELL,
+                SpellRegistry.LIGHTNING_BOLT_SPELL,
+                SpellRegistry.CHARGE_SPELL,
+                SpellRegistry.THUNDERSTORM_SPELL
+        );
+    }
+
     private boolean shadowstepBehind(Player target) {
         if (!(this.level() instanceof ServerLevel serverLevel)) {
             return false;
@@ -560,9 +654,12 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         }
         horizontal = horizontal.normalize();
         Vec3 behind = target.position().subtract(horizontal.scale(3.0D));
+        double baseY = this.isFlying()
+                ? serverLevel.getHeight(Heightmap.Types.MOTION_BLOCKING, Mth.floor(behind.x), Mth.floor(behind.z)) + FLY_HEIGHT
+                : target.getY();
 
         for (double dy : new double[]{0.0D, 1.0D, -1.0D, 2.0D}) {
-            double candidateY = target.getY() + dy;
+            double candidateY = baseY + dy;
             if (!serverLevel.noCollision(this, this.getBoundingBox()
                     .move(behind.x - this.getX(), candidateY - this.getY(), behind.z - this.getZ()))) {
                 continue;
@@ -570,12 +667,42 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             serverLevel.sendParticles(ParticleTypes.REVERSE_PORTAL, this.getX(), this.getY() + 1.0D, this.getZ(),
                     28, 0.4D, 0.8D, 0.4D, 0.12D);
             this.teleportTo(behind.x, candidateY, behind.z);
+            this.setDeltaMovement(Vec3.ZERO);
+            this.resetFallDistance();
+            this.getMoveControl().setWantedPosition(behind.x, candidateY, behind.z, 0.0D);
             serverLevel.sendParticles(ParticleTypes.PORTAL, behind.x, candidateY + 1.0D, behind.z,
                     32, 0.4D, 0.8D, 0.4D, 0.15D);
             this.playSound(SoundEvents.ENDERMAN_TELEPORT, 1.2F, 0.7F);
             this.getNavigation().stop();
             this.getLookControl().setLookAt(target, 60.0F, 60.0F);
             return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean setTeleportLocationBehindTarget(int distance) {
+        if (!this.isFlying()) {
+            return super.setTeleportLocationBehindTarget(distance);
+        }
+        LivingEntity target = this.getTarget();
+        if (target == null) {
+            return false;
+        }
+        Vec3 look = target.getLookAngle();
+        Vec3 horizontal = new Vec3(look.x, 0.0D, look.z);
+        if (horizontal.lengthSqr() < 1.0E-4D) {
+            return false;
+        }
+        Vec3 behind = target.position().subtract(horizontal.normalize().scale(distance));
+        double baseY = this.level().getHeight(Heightmap.Types.MOTION_BLOCKING,
+                Mth.floor(behind.x), Mth.floor(behind.z)) + FLY_HEIGHT;
+        for (double dy : new double[]{0.0D, 1.0D, -1.0D, 2.0D}) {
+            Vec3 candidate = new Vec3(behind.x, baseY + dy + 0.1D, behind.z);
+            if (this.level().noCollision(this, this.getBoundingBox().move(candidate.subtract(this.position())))) {
+                this.getMagicData().setAdditionalCastData(new TeleportSpell.TeleportData(candidate));
+                return true;
+            }
         }
         return false;
     }
@@ -638,7 +765,20 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     @Override
+    public boolean causeFallDamage(float fallDistance, float multiplier, DamageSource source) {
+        // 分身不摔血：三阶段高空召唤、落点被挡等情况下也绝不扣血
+        if (this.isClone) {
+            this.resetFallDistance();
+            return false;
+        }
+        return super.causeFallDamage(fallDistance, multiplier, source);
+    }
+
+    @Override
     public boolean hurt(DamageSource source, float amount) {
+        if (!this.level().isClientSide && this.isSpawnProtected() && !ignoresBossProtection(source)) {
+            return false;
+        }
         boolean interrupted = !this.level().isClientSide && this.isCastingHealSpell();
         if (!this.level().isClientSide && !this.isClone) {
             this.recentHits = Math.min(this.recentHits + 2, 40);
@@ -738,12 +878,15 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         if (!this.level().isClientSide) {
             this.applyConfiguredHealth();
             this.joinBossTeam();
-            this.equipStaff();
+            this.updateHeldWeapon();
         }
     }
 
-    private void equipStaff() {
-        this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(ItemRegistry.PYRIUM_STAFF.get()));
+    /** 地面阶段（一、二阶段）手持蚀月龙镰挥砍，转阶段升空后空手（镰刀消失）。 */
+    private void updateHeldWeapon() {
+        boolean holdScythe = !this.isFlying() && this.getPhase() != Phases.Transitioning.ordinal();
+        this.setItemSlot(EquipmentSlot.MAINHAND,
+                holdScythe ? new ItemStack(CWFItems.DRAGON_SCYTHE.get()) : ItemStack.EMPTY);
         this.setDropChance(EquipmentSlot.MAINHAND, 0.0F);
     }
 
@@ -821,13 +964,16 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         }
 
         this.bossEvent.setName(this.buildBossName());
+        this.updateHeldWeapon();
 
         if (newPhase == Phases.FirstPhase.ordinal()) {
+            this.setNoGravity(false);
             this.bossEvent.setColor(BossEvent.BossBarColor.BLUE);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
             this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
             this.registerFirstPhaseGoals();
         } else if (newPhase == Phases.SecondPhase.ordinal()) {
+            this.setNoGravity(false);
             this.bossEvent.setColor(BossEvent.BossBarColor.PINK);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
             this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
@@ -839,6 +985,8 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             this.bossEvent.setColor(BossEvent.BossBarColor.YELLOW);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
             this.phaseTransitionTimer = TRANSITION_TIME;
+            this.transitionTargetY = this.getHoverTargetY();
+            this.setNoGravity(true);
             this.clearGoals();
             this.goalSelector.addGoal(0, new FloatGoal(this));
             this.getNavigation().stop();
@@ -851,6 +999,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             }
             this.playSound(SoundEvents.WITHER_AMBIENT, 2.0F, 0.6F);
         } else if (newPhase == Phases.ThirdPhase.ordinal()) {
+            this.setNoGravity(true);
             this.bossEvent.setColor(BossEvent.BossBarColor.YELLOW);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.NOTCHED_10);
             this.registerThirdPhaseGoals();
@@ -868,21 +1017,119 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     private void tickTransition() {
         this.phaseTransitionTimer--;
 
+        if (Double.isNaN(this.transitionTargetY)) {
+            this.transitionTargetY = this.getHoverTargetY();
+        }
+        int remaining = Math.max(1, this.phaseTransitionTimer);
+        double dy = this.transitionTargetY - this.getY();
+        if (Math.abs(dy) > 1.0E-3D) {
+            double step = Mth.clamp(dy / remaining, -0.4D, 0.4D);
+            this.move(MoverType.SELF, new Vec3(0.0D, step, 0.0D));
+        }
+        this.setDeltaMovement(Vec3.ZERO);
+        this.resetFallDistance();
+
         Player nearest = this.level().getNearestPlayer(this, 32.0D);
         if (nearest != null) {
             this.getLookControl().setLookAt(nearest, 30.0F, 30.0F);
         }
 
-        if (this.level() instanceof ServerLevel serverLevel
-                && (this.phaseTransitionTimer == TRANSITION_TIME - 20 || this.phaseTransitionTimer == 60
-                || this.phaseTransitionTimer == 1)) {
-            this.spawnRingOfLightning(serverLevel, 8, 6.0D);
-            this.playSound(SoundEvents.LIGHTNING_BOLT_THUNDER, 2.0F, 0.8F);
+        if (this.level() instanceof ServerLevel serverLevel) {
+            int elapsedTransition = TRANSITION_TIME - this.phaseTransitionTimer;
+            if (elapsedTransition >= RING_EFFECT_START_TICK && elapsedTransition <= RING_EFFECT_END_TICK) {
+                this.spawnTransitionExpandingRing(serverLevel, elapsedTransition);
+            }
+            if (this.phaseTransitionTimer == TRANSITION_TIME - 20 || this.phaseTransitionTimer == 60
+                    || this.phaseTransitionTimer == 1) {
+                this.spawnRingOfLightning(serverLevel, 8, 6.0D);
+                this.playSound(SoundEvents.LIGHTNING_BOLT_THUNDER, 2.0F, 0.8F);
+            }
         }
 
         if (this.phaseTransitionTimer <= 0) {
             this.setPhase(Phases.ThirdPhase.ordinal());
         }
+    }
+
+    /**
+     * 转阶段升空时以 Boss 为中心向外炸开的球形特效：紫色尘埃 + 末地烛白色粒子 + 传送门紫色碎点。
+     * 球面粒子带沿法线向外的初速，速度按"在窗口结束时飞到约 10.5 格"来算，粒子只往外飞、壳内不留粒子，
+     * 整体像一个不断膨胀的爆炸球壳；中心随 Boss 升空移动。
+     */
+    private void spawnTransitionExpandingRing(ServerLevel level, int elapsedTransition) {
+        double progress = Mth.clamp(
+                (elapsedTransition - RING_EFFECT_START_TICK)
+                        / (double) (RING_EFFECT_END_TICK - RING_EFFECT_START_TICK),
+                0.0D, 1.0D);
+        // 先快后慢的扩散曲线
+        double eased = 1.0D - (1.0D - progress) * (1.0D - progress);
+        double radius = 0.8D + eased * 8.6D;
+        double cx = this.getX();
+        double cy = this.getY() + 1.1D;
+        double cz = this.getZ();
+        double spin = elapsedTransition * 0.14D;
+
+        // 壳层粒子外扩初速：按剩余时间算出「窗口结束时刚好飞到 10.5 格」所需速度，粒子随壳一起走、不会留在里面
+        int ticksLeft = Math.max(1, RING_EFFECT_END_TICK - elapsedTransition);
+        double travel = Math.max(0.25D, 10.5D - radius);
+        double baseSpeed = Mth.clamp(travel * 0.02D / (1.0D - Math.pow(0.98D, ticksLeft)), 0.12D, 0.5D);
+
+        DustParticleOptions purple = new DustParticleOptions(new Vector3f(0.62F, 0.25F, 1.0F), 1.7F);
+        DustParticleOptions bright = new DustParticleOptions(new Vector3f(0.86F, 0.58F, 1.0F), 1.35F);
+
+        // 纬度层仰角（度）：从下到上拼成球壳
+        double[] elevations = {-62.0D, -36.0D, -12.0D, 12.0D, 36.0D, 62.0D, 82.0D};
+        int pointIndex = 0;
+        for (int ring = 0; ring < elevations.length; ring++) {
+            double phi = Math.toRadians(elevations[ring]);
+            double cosPhi = Math.cos(phi);
+            double sinPhi = Math.sin(phi);
+            double ringRadius = Math.max(0.05D, radius * cosPhi);
+            // 纵向稍微压扁一点（0.85），贴合 Boss 身高比例
+            double ringY = cy + radius * sinPhi * 0.85D;
+            int count = Math.max(4, (int) Math.round(11.0D * cosPhi));
+            double ringOffset = spin + ring * 1.1D;
+            for (int i = 0; i < count; i++) {
+                double angle = Math.PI * 2.0D * i / count + ringOffset;
+                double cos = Math.cos(angle);
+                double sin = Math.sin(angle);
+                double wave = Math.sin(angle * 2.0D + progress * 8.0D + ring) * 0.12D;
+                double x = cx + cos * ringRadius;
+                double z = cz + sin * ringRadius;
+                double y = ringY + wave;
+
+                // 球面向外的单位方向（与压扁系数一致，再归一化）
+                double nx = cos * cosPhi;
+                double ny = sinPhi * 0.85D;
+                double nz = sin * cosPhi;
+                double len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+                if (len < 1.0E-4D) {
+                    len = 1.0D;
+                }
+                nx /= len;
+                ny /= len;
+                nz /= len;
+
+                // 球壳主体：紫色尘埃（部分点用亮紫），带向外初速
+                double speed = baseSpeed * (0.88D + this.random.nextDouble() * 0.24D);
+                level.sendParticles((pointIndex % 3 == 0) ? bright : purple,
+                        x, y, z, 0, nx, ny, nz, speed);
+                // 隔点嵌末地烛白色粒子，白点飞得稍快一点形成外沿火花
+                if ((pointIndex & 1) == 0) {
+                    double rodSpeed = speed * 1.06D;
+                    level.sendParticles(ParticleTypes.END_ROD, x, y, z, 0, nx, ny, nz, rodSpeed);
+                }
+                // 少量传送门紫粒子，速度更快做向外拖尾
+                if (pointIndex % 6 == 0) {
+                    double portalSpeed = Math.min(0.6D, speed * 1.35D + 0.03D);
+                    level.sendParticles(ParticleTypes.PORTAL, x, y, z, 0, nx, ny, nz, portalSpeed);
+                }
+                pointIndex++;
+            }
+        }
+        // 南北极各补一颗，球壳收口
+        level.sendParticles(ParticleTypes.END_ROD, cx, cy + radius * 0.9D, cz, 0, 0.0D, 1.0D, 0.0D, baseSpeed);
+        level.sendParticles(purple, cx, cy - radius * 0.9D, cz, 0, 0.0D, -1.0D, 0.0D, baseSpeed);
     }
 
     @Override
@@ -914,6 +1161,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
                 setBaseValue(this, Attributes.ATTACK_DAMAGE, CWFConfig.CLONE_ATTACK_DAMAGE.get().floatValue());
                 setBaseValue(this, Attributes.MOVEMENT_SPEED, 0.3D);
                 this.setHealth(Math.min(this.getHealth(), CWFConfig.CLONE_MAX_HEALTH.get().floatValue()));
+                this.updateHeldWeapon();
             }
         } else if (!this.level().isClientSide) {
             this.restorePhaseSetup();
@@ -921,21 +1169,26 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     private void restorePhaseSetup() {
+        this.updateHeldWeapon();
         this.bossEvent.setName(this.buildBossName());
         switch (this.getPhase()) {
             case 1 -> {
+                this.setNoGravity(false);
                 this.bossEvent.setColor(BossEvent.BossBarColor.PINK);
                 this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
                 this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
                 this.registerSecondPhaseGoals();
             }
             case 2 -> {
+                this.setNoGravity(true);
+                this.transitionTargetY = this.getHoverTargetY();
                 this.bossEvent.setColor(BossEvent.BossBarColor.YELLOW);
                 this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
                 this.clearGoals();
                 this.goalSelector.addGoal(0, new FloatGoal(this));
             }
             case 3 -> {
+                this.setNoGravity(true);
                 this.bossEvent.setColor(BossEvent.BossBarColor.YELLOW);
                 this.bossEvent.setOverlay(BossEvent.BossBarOverlay.NOTCHED_10);
                 this.registerThirdPhaseGoals();

@@ -4,5 +4,6 @@
   "boss.corrupted_wine_fox_boss.phase.first": "First Phase",
   "boss.corrupted_wine_fox_boss.phase.second": "Second Phase",
   "boss.corrupted_wine_fox_boss.phase.transitioning": "Transforming",
-  "boss.corrupted_wine_fox_boss.phase.final": "Final Phase"
+  "boss.corrupted_wine_fox_boss.phase.final": "Final Phase",
+  "item.corrupted_wine_fox.dragon_scythe": "Eclipse Dragon Scythe"
 }

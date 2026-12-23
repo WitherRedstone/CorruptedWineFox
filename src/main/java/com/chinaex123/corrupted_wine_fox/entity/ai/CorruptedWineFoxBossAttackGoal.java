@@ -21,10 +21,10 @@ import java.util.List;
 
 public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
 
-    /** 近战判定距离。比实体自身的交互距离大一些，手感上"够得着" */
-    private static final float MELEE_RANGE = 4.0F;
-    /** 贴脸距离：这个距离内不再让施法概率压过近战 */
-    private static final float POINT_BLANK_RANGE = 2.5F;
+    /** 近战触发距离：3 格以内优先近战，超过 3 格用法术 */
+    private static final float MELEE_RANGE = 3.0F;
+    /** 追击时贴近到这个距离就停，保证近战冷却结束后能进入近战范围 */
+    private static final float MELEE_APPROACH_RANGE = 2.3F;
     /** 命中帧发生时的前冲力度 */
     private static final float LUNGE_POWER = 0.45F;
     /** 命中判定的距离宽容倍率 */
@@ -41,24 +41,39 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     private static final int DEFAULT_SPELL_COOLDOWN_MAX = 60;
     /** 施放强力治疗的概率 */
     private static final float GREATER_HEAL_CHANCE = 0.05F;
-    /** 被连续攻击后防御法术的冷却 */
-    private static final int DEFENSE_COOLDOWN = 160;
     /** 想放法术时的最大距离 */
     private static final double CAST_RANGE = 12.0D;
+    /** 距离很远（超出这个值）且瞬移冷却好了才会用血步/传送贴近 */
+    private static final double TELEPORT_RANGE = 10.0D;
+    private static final int TELEPORT_COOLDOWN = 100;
+    /** 辅助法术的冷却与随机穿插概率 */
+    private static final int SUPPORT_COOLDOWN = 120;
+    private static final float SUPPORT_CHANCE = 0.4F;
+    /** 持续类法术的冷却与随机穿插概率 */
+    private static final int CONTINUOUS_COOLDOWN = 160;
+    private static final float CONTINUOUS_CHANCE = 0.35F;
+    /** 飞行阶段：玩家超过这个距离就飞过去贴近 */
+    private static final double FLIGHT_FOLLOW_DISTANCE = 8.0D;
+    /** 飞行阶段：追到这个距离以内就停下悬停施法 */
+    private static final double FLIGHT_STOP_DISTANCE = 5.0D;
 
     private final CorruptedWineFoxBossEntity boss;
     private final List<AttackAnimationData> moveset;
-    /** 攻击法术池 */
+    /** 直接攻击法术池 */
     private final List<AbstractSpell> attackSpells = new ArrayList<>();
-    /** 防御法术池 */
-    private final List<AbstractSpell> defenseSpells = new ArrayList<>();
-    /** 治疗法术池 */
-    private final List<AbstractSpell> healSpells = new ArrayList<>();
+    /** 瞬移法术池 */
+    private final List<AbstractSpell> teleportSpells = new ArrayList<>();
+    /** 持续类法术池 */
+    private final List<AbstractSpell> continuousSpells = new ArrayList<>();
+    /** 辅助法术池（含治疗） */
+    private final List<AbstractSpell> supportSpells = new ArrayList<>();
     /** 本阶段的施法冷却区间 */
     private int spellCooldownMin = DEFAULT_SPELL_COOLDOWN_MIN;
     private int spellCooldownMax = DEFAULT_SPELL_COOLDOWN_MAX;
     private int healCooldown;
-    private int defenseCooldown;
+    private int teleportCooldown;
+    private int supportCooldown;
+    private int continuousCooldown;
 
     private AttackAnimationData currentAttack;
     private AttackAnimationData nextAttack;
@@ -67,10 +82,12 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     /** 0 表示"这一段刚播完"，-1 表示空闲，>0 表示正在出手 */
     private int meleeAnimTimer = -1;
     private boolean playedSwingSound;
-    /** 偏好近战（而不是放法术）的概率，0 = 几乎只放法术，1 = 几乎只砍人 */
-    private float meleeChance = 0.5F;
     /** 距离下次出手还差多少 tick */
-    private int attackCooldown = 10;
+    private int spellCooldown = 10;
+    /** 近战冷却，和法术冷却分开算：贴脸时不被法术冷却卡住 */
+    private int meleeCooldown;
+    /** 飞行阶段是否正在追玩家（带滞回，避免在阈值边缘来回开关） */
+    private boolean flightChasing;
 
     public CorruptedWineFoxBossAttackGoal(CorruptedWineFoxBossEntity boss, List<AttackAnimationData> moveset, double speed,
                                           int intervalMin, int intervalMax) {
@@ -80,7 +97,7 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     }
 
     /**
-     * 设置本阶段的攻击法术池。
+     * 设置本阶段的直接攻击法术池。
      */
     public void setAttackSpells(List<AbstractSpell> spells) {
         this.attackSpells.clear();
@@ -88,19 +105,27 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     }
 
     /**
-     * 设置防御法术池（被连续攻击时使用）。
+     * 设置本阶段的瞬移法术池。
      */
-    public void setDefenseSpells(List<AbstractSpell> spells) {
-        this.defenseSpells.clear();
-        this.defenseSpells.addAll(spells);
+    public void setTeleportSpells(List<AbstractSpell> spells) {
+        this.teleportSpells.clear();
+        this.teleportSpells.addAll(spells);
     }
 
     /**
-     * 设置治疗法术池（低血量时使用）。
+     * 设置本阶段的持续类法术池。
      */
-    public void setHealSpells(List<AbstractSpell> spells) {
-        this.healSpells.clear();
-        this.healSpells.addAll(spells);
+    public void setContinuousSpells(List<AbstractSpell> spells) {
+        this.continuousSpells.clear();
+        this.continuousSpells.addAll(spells);
+    }
+
+    /**
+     * 设置本阶段的辅助法术池（含治疗）。
+     */
+    public void setSupportSpells(List<AbstractSpell> spells) {
+        this.supportSpells.clear();
+        this.supportSpells.addAll(spells);
     }
 
     /**
@@ -115,11 +140,8 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     public void start() {
         super.start();
         this.nextAttack = this.pickAttack();
-        this.attackCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), 4, 12);
-    }
-
-    public void setMeleeChance(float chance) {
-        this.meleeChance = Mth.clamp(chance, 0.0F, 1.0F);
+        this.spellCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), 4, 12);
+        this.meleeCooldown = 0;
     }
 
     @Override
@@ -152,8 +174,17 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
         if (this.healCooldown > 0) {
             this.healCooldown--;
         }
-        if (this.defenseCooldown > 0) {
-            this.defenseCooldown--;
+        if (this.teleportCooldown > 0) {
+            this.teleportCooldown--;
+        }
+        if (this.supportCooldown > 0) {
+            this.supportCooldown--;
+        }
+        if (this.continuousCooldown > 0) {
+            this.continuousCooldown--;
+        }
+        if (this.meleeCooldown > 0) {
+            this.meleeCooldown--;
         }
         this.boss.getLookControl().setLookAt(target);
 
@@ -171,48 +202,43 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
             return;
         }
 
-        // 上一段刚播完：收尾并进入冷却
+        // 上一段刚播完：收尾并进入近战冷却
         if (this.meleeAnimTimer == 0) {
             this.nextAttack = this.pickAttack();
             this.meleeAnimTimer = -1;
-            this.attackCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), MELEE_COOLDOWN_MIN,
+            this.meleeCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), MELEE_COOLDOWN_MIN,
                     MELEE_COOLDOWN_MAX);
             return;
         }
 
-        // 吟唱中：等它唱完再说
-        if (this.boss.isCasting()) {
-            return;
-        }
-
-        if (this.attackCooldown > 0) {
-            if (distanceSqr <= (double) (POINT_BLANK_RANGE * POINT_BLANK_RANGE) && this.attackCooldown > 5) {
-                this.attackCooldown = 5;
-            }
-            --this.attackCooldown;
+        // 吟唱中或施法动作还没播完：等它演完再说
+        if (this.boss.isCasting() || this.boss.isCastingVisual()) {
             return;
         }
 
         float range = this.meleeRange();
-        boolean inMeleeRange = distanceSqr <= (double) (range * range)
+        boolean inMeleeRange = !this.boss.isFlying()
+                && distanceSqr <= (double) (range * range)
                 && Utils.hasLineOfSight(this.boss.level(), this.boss, target, true);
-        boolean pointBlank = distanceSqr <= (double) (POINT_BLANK_RANGE * POINT_BLANK_RANGE);
-        boolean preferMelee = pointBlank || this.boss.getRandom().nextFloat() < this.meleeChance;
 
-        if (inMeleeRange && preferMelee) {
-            this.doMeleeAction();
+        // 3 格以内只打近战：近战冷却好了就砍，没好的话原地等下一刀（不施法、不被法术冷却卡住）
+        if (inMeleeRange) {
+            if (this.meleeCooldown <= 0) {
+                this.doMeleeAction();
+            }
+            return;
+        }
+
+        // 法术冷却只在施法动作演完后才开始走
+        if (this.spellCooldown > 0) {
+            --this.spellCooldown;
             return;
         }
         if (this.tryCastSpell(target, distanceSqr)) {
             return;
         }
-        if (inMeleeRange) {
-            // 法术都在冷却里，那就直接砍
-            this.doMeleeAction();
-            return;
-        }
         // 既砍不到也放不出：下一 tick 立刻再试，交给移动逻辑去接近
-        this.attackCooldown = 1;
+        this.spellCooldown = 1;
     }
 
     private boolean tryCastSpell(LivingEntity target, double distanceSqr) {
@@ -223,18 +249,37 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
             return false;
         }
 
-        // 低血量优先治疗；被连续攻击时优先开防御法术；否则攻击
         AbstractSpell spell = null;
+        // 低血量优先治疗（治疗放在辅助池里）
         if (this.healCooldown <= 0 && this.boss.wantsHealSpell()) {
             spell = this.pickHealSpell();
             if (spell != null) {
                 this.healCooldown = CWFConfig.HEAL_COOLDOWN.get();
             }
         }
-        if (spell == null && this.defenseCooldown <= 0 && this.boss.wantsDefensiveSpell()) {
-            spell = pickFrom(this.defenseSpells);
+        // 距离过远时优先瞬移贴近
+        if (spell == null && this.teleportCooldown <= 0 && !this.teleportSpells.isEmpty()
+                && distanceSqr > TELEPORT_RANGE * TELEPORT_RANGE) {
+            spell = pickFrom(this.teleportSpells);
             if (spell != null) {
-                this.defenseCooldown = DEFENSE_COOLDOWN;
+                this.teleportCooldown = TELEPORT_COOLDOWN;
+            }
+        }
+        // 辅助法术：被连续攻击时优先，否则按概率穿插
+        if (spell == null && this.supportCooldown <= 0 && !this.supportSpells.isEmpty()) {
+            if (this.boss.wantsDefensiveSpell() || this.boss.getRandom().nextFloat() < SUPPORT_CHANCE) {
+                spell = this.pickSupportSpell();
+                if (spell != null) {
+                    this.supportCooldown = SUPPORT_COOLDOWN;
+                }
+            }
+        }
+        // 持续类法术：按概率穿插
+        if (spell == null && this.continuousCooldown <= 0 && !this.continuousSpells.isEmpty()
+                && this.boss.getRandom().nextFloat() < CONTINUOUS_CHANCE) {
+            spell = pickFrom(this.continuousSpells);
+            if (spell != null) {
+                this.continuousCooldown = CONTINUOUS_COOLDOWN;
             }
         }
         if (spell == null) {
@@ -247,11 +292,11 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
         int level = Mth.randomBetweenInclusive(this.boss.getRandom(), 1, 3);
         this.boss.initiateCastSpell(spell, level);
         if (this.boss.isCasting()) {
-            this.attackCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), this.spellCooldownMin,
+            this.spellCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), this.spellCooldownMin,
                     this.spellCooldownMax);
         } else {
-            // 蓝不够或还在这个法术的冷却里：很快换个选择，别傻站着
-            this.attackCooldown = 4;
+            // 没放出去（法术在冷却或条件不满足）：很快换个选择，别傻站着
+            this.spellCooldown = 4;
         }
         return true;
     }
@@ -260,14 +305,28 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     private AbstractSpell pickHealSpell() {
         AbstractSpell greaterHeal = SpellRegistry.GREATER_HEAL_SPELL.get();
         AbstractSpell heal = SpellRegistry.HEAL_SPELL.get();
-        if (this.boss.getRandom().nextFloat() < GREATER_HEAL_CHANCE
-                && this.healSpells.contains(greaterHeal)) {
+        boolean hasGreater = this.supportSpells.contains(greaterHeal);
+        boolean hasHeal = this.supportSpells.contains(heal);
+        if (!hasGreater && !hasHeal) {
+            return null;
+        }
+        if (hasGreater && (!hasHeal || this.boss.getRandom().nextFloat() < GREATER_HEAL_CHANCE)) {
             return greaterHeal;
         }
-        if (this.healSpells.contains(heal)) {
-            return heal;
+        return hasHeal ? heal : greaterHeal;
+    }
+
+    @Nullable
+    private AbstractSpell pickSupportSpell() {
+        AbstractSpell greaterHeal = SpellRegistry.GREATER_HEAL_SPELL.get();
+        AbstractSpell heal = SpellRegistry.HEAL_SPELL.get();
+        List<AbstractSpell> candidates = new ArrayList<>();
+        for (AbstractSpell spell : this.supportSpells) {
+            if (spell != heal && spell != greaterHeal) {
+                candidates.add(spell);
+            }
         }
-        return pickFrom(this.healSpells);
+        return pickFrom(candidates);
     }
 
     @Nullable
@@ -281,8 +340,8 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
     @Override
     protected void doMovement(double distanceSqr) {
         LivingEntity target = this.target;
-        // 出手期间不许往前挪
-        if (this.meleeAnimTimer > 0 || this.boss.isCasting()) {
+        // 出手/施法期间不许往前挪
+        if (this.meleeAnimTimer > 0 || this.boss.isCasting() || this.boss.isCastingVisual()) {
             this.boss.getNavigation().stop();
             this.stopDrift();
             if (target != null) {
@@ -294,8 +353,29 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
             this.boss.getNavigation().stop();
             return;
         }
+        if (this.boss.isFlying()) {
+            // 飞行阶段：玩家跑远了就飞过去贴近，追到身边后原地悬停施法（只按水平距离判断，飞行高度不参与）
+            double dx = target.getX() - this.boss.getX();
+            double dz = target.getZ() - this.boss.getZ();
+            double horizontalSqr = dx * dx + dz * dz;
+            if (this.flightChasing) {
+                if (horizontalSqr <= FLIGHT_STOP_DISTANCE * FLIGHT_STOP_DISTANCE || target.isDeadOrDying()) {
+                    this.flightChasing = false;
+                }
+            } else if (horizontalSqr >= FLIGHT_FOLLOW_DISTANCE * FLIGHT_FOLLOW_DISTANCE) {
+                this.flightChasing = true;
+            }
+            if (this.flightChasing) {
+                this.boss.getMoveControl().setWantedPosition(target.getX(), this.boss.getY(), target.getZ(), 1.0D);
+            } else {
+                this.boss.getNavigation().stop();
+                this.stopDrift();
+            }
+            this.boss.getLookControl().setLookAt(target, 30.0F, 30.0F);
+            return;
+        }
 
-        float range = this.meleeRange() * 0.85F;
+        float range = MELEE_APPROACH_RANGE;
         if (distanceSqr > (double) (range * range)) {
             this.boss.getNavigation().moveTo(target, 1.0D);
             this.boss.getLookControl().setLookAt(target, 30.0F, 30.0F);
@@ -331,14 +411,13 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
         this.nextAttack = this.pickAttack();
         this.meleeAnimTimer = this.currentAttack.lengthInTicks;
         this.playedSwingSound = false;
-        this.attackCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), MELEE_COOLDOWN_MIN, MELEE_COOLDOWN_MAX);
+        this.meleeCooldown = Mth.randomBetweenInclusive(this.boss.getRandom(), MELEE_COOLDOWN_MIN, MELEE_COOLDOWN_MAX);
 
         this.boss.swing(InteractionHand.MAIN_HAND);
         this.boss.getNavigation().stop();
         this.stopDrift();
         this.faceTarget();
 
-        // 服务端发包给附近客户端播放动作；带上时长，客户端播完自己停下
         this.boss.serverTriggerAnimation(this.currentAttack.animationId + "|" + this.currentAttack.lengthInTicks);
     }
 
@@ -483,9 +562,12 @@ public class CorruptedWineFoxBossAttackGoal extends WarlockAttackGoal {
         this.nextAttack = null;
         this.queueCombo = null;
         this.meleeAnimTimer = -1;
-        this.attackCooldown = 10;
+        this.spellCooldown = 10;
+        this.meleeCooldown = 0;
         this.healCooldown = 0;
-        this.defenseCooldown = 0;
+        this.teleportCooldown = 0;
+        this.supportCooldown = 0;
+        this.continuousCooldown = 0;
     }
 
     public List<String> debugMoveset() {
