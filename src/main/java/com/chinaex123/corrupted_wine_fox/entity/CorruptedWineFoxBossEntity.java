@@ -20,6 +20,7 @@ import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.util.Mth;
@@ -32,6 +33,7 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.control.LookControl;
@@ -75,11 +77,14 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
     }
 
     private static final int TRANSITION_TIME = 200;
-    /** 转阶段升空时的扩张圆环特效时间窗口（相对转阶段开始的 tick，约 6.5s ~ 8.5s） */
+    /** 三阶段全部法术强度 +5% */
+    private static final ResourceLocation THIRD_PHASE_SPELL_POWER_ID =
+            ResourceLocation.fromNamespaceAndPath(CorruptedWineFox.MODID, "third_phase_spell_power");
+    private static final double THIRD_PHASE_SPELL_POWER_BONUS = 0.05D;
+    /** 转阶段升空时的扩张圆环特效时间窗口 */
     private static final int RING_EFFECT_START_TICK = 130;
     private static final int RING_EFFECT_END_TICK = 170;
 
-    // AttackAnimationData 的命中参数是“剩余 tick”：命中时刻 = 长度 - 参数
     // attack 0.375s：手臂在 0.25s 完全伸展，命中帧 5 tick（剩 3）
     private static final AttackAnimationData ATTACK_QUICK = new AttackAnimationData(8, "attack", 3);
     // attack_cross 1.25s：两段躯干挥转峰值 0.45s / 0.7s，命中帧 9 / 14 tick（剩 16 / 11）
@@ -469,6 +474,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
 
     private void tickThirdPhase() {
         this.ensurePermanentResistance();
+        this.applyThirdPhaseSpellPower();
         Player target = this.getTarget() instanceof Player player ? player
                 : this.level().getNearestPlayer(this, 32.0D);
         if (target == null) {
@@ -969,8 +975,22 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
         if (current != null) {
             this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
         }
-        // 抗性提升 III（amplifier 2）
         this.addEffect(new MobEffectInstance(MobEffects.DAMAGE_RESISTANCE, -1, 2, false, true, true));
+    }
+
+    private void applyThirdPhaseSpellPower() {
+        AttributeInstance attribute = this.getAttribute(AttributeRegistry.SPELL_POWER);
+        if (attribute != null && attribute.getModifier(THIRD_PHASE_SPELL_POWER_ID) == null) {
+            attribute.addPermanentModifier(new AttributeModifier(THIRD_PHASE_SPELL_POWER_ID,
+                    THIRD_PHASE_SPELL_POWER_BONUS, AttributeModifier.Operation.ADD_MULTIPLIED_BASE));
+        }
+    }
+
+    private void removeThirdPhaseSpellPower() {
+        AttributeInstance attribute = this.getAttribute(AttributeRegistry.SPELL_POWER);
+        if (attribute != null) {
+            attribute.removeModifier(THIRD_PHASE_SPELL_POWER_ID);
+        }
     }
 
     @Override
@@ -987,17 +1007,20 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             this.bossEvent.setColor(BossEvent.BossBarColor.BLUE);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
             this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
+            this.removeThirdPhaseSpellPower();
             this.registerFirstPhaseGoals();
         } else if (newPhase == Phases.SecondPhase.ordinal()) {
             this.setNoGravity(false);
             this.bossEvent.setColor(BossEvent.BossBarColor.PINK);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
             this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
+            this.removeThirdPhaseSpellPower();
             this.registerSecondPhaseGoals();
             if (oldPhase == Phases.FirstPhase.ordinal()) {
                 this.playSound(SoundEvents.WITHER_AMBIENT, 2.0F, 0.8F);
             }
         } else if (newPhase == Phases.Transitioning.ordinal()) {
+            this.removeThirdPhaseSpellPower();
             this.bossEvent.setColor(BossEvent.BossBarColor.YELLOW);
             this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
             this.phaseTransitionTimer = TRANSITION_TIME;
@@ -1021,6 +1044,7 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
             this.registerThirdPhaseGoals();
             this.serverTriggerAnimation("");
             this.ensurePermanentResistance();
+            this.applyThirdPhaseSpellPower();
             if (oldPhase == Phases.Transitioning.ordinal()) {
                 this.playSound(SoundEvents.WITHER_SPAWN, 2.0F, 0.7F);
                 if (this.level() instanceof ServerLevel serverLevel) {
@@ -1194,9 +1218,11 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
                 this.bossEvent.setColor(BossEvent.BossBarColor.PINK);
                 this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
                 this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
+                this.removeThirdPhaseSpellPower();
                 this.registerSecondPhaseGoals();
             }
             case 2 -> {
+                this.removeThirdPhaseSpellPower();
                 this.setNoGravity(true);
                 this.transitionTargetY = this.getHoverTargetY();
                 this.bossEvent.setColor(BossEvent.BossBarColor.YELLOW);
@@ -1210,11 +1236,13 @@ public class CorruptedWineFoxBossEntity extends AbstractBossEntity {
                 this.bossEvent.setOverlay(BossEvent.BossBarOverlay.NOTCHED_10);
                 this.registerThirdPhaseGoals();
                 this.ensurePermanentResistance();
+                this.applyThirdPhaseSpellPower();
             }
             default -> {
                 this.bossEvent.setColor(BossEvent.BossBarColor.BLUE);
                 this.bossEvent.setOverlay(BossEvent.BossBarOverlay.PROGRESS);
                 this.removeEffect(MobEffects.DAMAGE_RESISTANCE);
+                this.removeThirdPhaseSpellPower();
                 this.registerFirstPhaseGoals();
             }
         }
